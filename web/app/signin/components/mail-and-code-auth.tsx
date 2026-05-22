@@ -29,11 +29,6 @@ export default function MailAndCodeAuth({ isInvite }: MailAndCodeAuthProps) {
         toast.error(t('error.emailEmpty', { ns: 'login' }))
         return
       }
-
-      if (!emailRegex.test(email)) {
-        toast.error(t('error.emailInValid', { ns: 'login' }))
-        return
-      }
       setIsLoading(true)
       const ret = await sendEMailLoginCode(email, locale)
       if (ret.result === 'success') {
@@ -63,7 +58,7 @@ export default function MailAndCodeAuth({ isInvite }: MailAndCodeAuthProps) {
       <div className="mb-2">
         <label htmlFor="email" className="system-md-semibold my-2 text-text-secondary">{t('email', { ns: 'login' })}</label>
         <div className="mt-1">
-          <Input id="email" type="email" disabled={isInvite} value={email} placeholder={t('emailPlaceholder', { ns: 'login' }) as string} onChange={e => setEmail(e.target.value)} />
+          <Input id="email" type="text" disabled={isInvite} value={email} placeholder={t('emailPlaceholder', { ns: 'login' }) as string} onChange={e => setEmail(e.target.value)} />
         </div>
         <div className="mt-3">
           <Button type="submit" loading={loading} disabled={loading || !email} variant="primary" className="w-full">{t('signup.verifyMail', { ns: 'login' })}</Button>

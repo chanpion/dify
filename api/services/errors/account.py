@@ -55,3 +55,9 @@ class MemberNotInTenantError(BaseServiceError):
 
 class RoleAlreadyAssignedError(BaseServiceError):
     pass
+
+
+class SSOAuthenticationError(BaseServiceError):
+    """SSO authentication error."""
+
+    pass

@@ -9,7 +9,7 @@ from libs.file_utils import search_file_upwards
 
 from .deploy import DeploymentConfig
 from .enterprise import EnterpriseFeatureConfig
-from .extra import ExtraServiceConfig
+from .extra import ExtraServiceConfig, SSOConfig
 from .feature import FeatureConfig
 from .middleware import MiddlewareConfig
 from .observability import ObservabilityConfig
@@ -66,6 +66,8 @@ class DifyConfig(
     MiddlewareConfig,
     # Extra service configs
     ExtraServiceConfig,
+    # SSO configs
+    SSOConfig,
     # Observability configs
     ObservabilityConfig,
     # Remote source configs

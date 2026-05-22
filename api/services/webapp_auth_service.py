@@ -32,8 +32,19 @@ class WebAppAuthService:
 
     @staticmethod
     def authenticate(email: str, password: str) -> Account:
-        """authenticate account with email and password"""
+        """authenticate account with email or username and password"""
+        # Try to find account by email first (exact match)
         account = AccountService.get_account_by_email_with_case_fallback(email)
+        
+        # If not found and input doesn't look like an email, try searching by username pattern
+        # For SSO users, the email field might contain username@sso.local format
+        if not account and '@' not in email:
+            # Try to find by username pattern (e.g., username@sso.local)
+            from sqlalchemy import select
+            account = db.session.execute(
+                select(Account).where(Account.email.like(f"{email}@%"))
+            ).scalar_one_or_none()
+        
         if not account:
             raise AccountNotFoundError()
 

@@ -1,3 +1,4 @@
+import logging
 from typing import Any
 
 import flask_login
@@ -44,15 +45,20 @@ from libs.token import (
 )
 from services.account_service import AccountService, RegisterService, TenantService
 from services.billing_service import BillingService
-from services.errors.account import AccountRegisterError
+from services.errors.account import (
+    AccountRegisterError,
+    SSOAuthenticationError,
+)
 from services.errors.workspace import WorkSpaceNotAllowedCreateError, WorkspacesLimitExceededError
 from services.feature_service import FeatureService
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_REF_TEMPLATE_SWAGGER_2_0 = "#/definitions/{model}"
 
 
 class LoginPayload(BaseModel):
-    email: EmailStr = Field(..., description="Email address")
+    email: str = Field(..., description="Email address or username")
     password: str = Field(..., description="Password")
     remember_me: bool = Field(default=False, description="Remember me flag")
     invite_token: str | None = Field(default=None, description="Invitation token")
@@ -90,53 +96,113 @@ class LoginApi(Resource):
     def post(self):
         """Authenticate user and login."""
         args = LoginPayload.model_validate(console_ns.payload)
-        request_email = args.email
-        normalized_email = request_email.lower()
+        request_identifier = args.email  # Could be email or username
+        normalized_identifier = request_identifier.lower()
 
-        if dify_config.BILLING_ENABLED and BillingService.is_email_in_freeze(normalized_email):
+        # Log password info (not the actual password for security)
+        logger.info(f"Login attempt - identifier: {normalized_identifier}, password_length: {len(args.password) if args.password else 0}")
+        
+        # Determine if this is an email or username
+        is_email_format = _is_valid_email(normalized_identifier)
+        logger.info("Input format check - is_email: %s, identifier: %s", is_email_format, normalized_identifier)
+                
+        # Check if SSO is enabled
+        sso_enabled = dify_config.SPRING_SECURITY_AUTH_URL and len(dify_config.SPRING_SECURITY_AUTH_URL) > 0
+        logger.info(f"SSO status - enabled: {sso_enabled}, auth_url: {dify_config.SPRING_SECURITY_AUTH_URL[:50] if dify_config.SPRING_SECURITY_AUTH_URL else 'None'}...")
+                
+        # Smart routing:
+        # - If input is username (no @) AND SSO is enabled -> Use SSO
+        # - If input is email OR SSO is disabled -> Use local auth
+        use_sso = sso_enabled and not is_email_format
+        logger.info("Auth routing - use_sso: %s (sso_enabled=%s, is_email=%s)", use_sso, sso_enabled, is_email_format)
+
+        # Smart routing:
+        # - If input is username (no @) AND SSO is enabled -> Use SSO
+        # - If input is email OR SSO is disabled -> Use local auth
+        use_sso = sso_enabled and not is_email_format
+
+        # For rate limiting, we need to handle both cases
+        identifier_for_rate_limit = normalized_identifier
+
+        if dify_config.BILLING_ENABLED and is_email_format and BillingService.is_email_in_freeze(normalized_identifier):
             raise AccountInFreezeError()
 
-        is_login_error_rate_limit = AccountService.is_login_error_rate_limit(normalized_email)
+        is_login_error_rate_limit = AccountService.is_login_error_rate_limit(identifier_for_rate_limit)
         if is_login_error_rate_limit:
             raise EmailPasswordLoginLimitError()
 
         invite_token = args.invite_token
         invitation_data: dict[str, Any] | None = None
-        if invite_token:
-            invitation_data = RegisterService.get_invitation_with_case_fallback(None, request_email, invite_token)
+        if invite_token and is_email_format:
+            invitation_data = RegisterService.get_invitation_with_case_fallback(None, request_identifier, invite_token)
             if invitation_data is None:
                 invite_token = None
 
         try:
-            if invitation_data:
-                data = invitation_data.get("data", {})
-                invitee_email = data.get("email") if data else None
-                invitee_email_normalized = invitee_email.lower() if isinstance(invitee_email, str) else invitee_email
-                if invitee_email_normalized != normalized_email:
-                    raise InvalidEmailError()
-            account = _authenticate_account_with_case_fallback(
-                request_email, normalized_email, args.password, invite_token
-            )
+            if use_sso:
+                # SSO authentication (username format)
+                logger.info("=== Starting SSO authentication for username: %s ===", normalized_identifier)
+                        
+                # For SSO, we need to construct a pseudo-email for Dify's account system
+                # Format: username@sso.local (internal use only)
+                pseudo_email = f"{normalized_identifier}@sso.local"
+                logger.info("SSO - constructed pseudo_email: %s", pseudo_email)
+                        
+                token_pair = AccountService.login_with_sso(
+                    email=pseudo_email,
+                    password=args.password,
+                    ip_address=extract_remote_ip(request)
+                )
+                logger.info("=== SSO authentication successful for: %s ===", normalized_identifier)
+            else:
+                # Local authentication (email format or SSO disabled)
+                if not is_email_format:
+                    # Username provided but SSO not enabled
+                    logger.warning("Username '%s' provided but SSO not enabled", normalized_identifier)
+                    raise AuthenticationFailedError()
+                        
+                logger.info("=== Starting local authentication for email: %s ===", normalized_identifier)
+
+                # Traditional local authentication
+                if invitation_data:
+                    data = invitation_data.get("data", {})
+                    invitee_email = data.get("email") if data else None
+                    invitee_email_normalized = invitee_email.lower() if isinstance(invitee_email, str) else invitee_email
+                    if invitee_email_normalized != normalized_identifier:
+                        raise InvalidEmailError()
+                account = _authenticate_account_with_case_fallback(
+                    request_identifier, normalized_identifier, args.password, invite_token
+                )
+                # SELF_HOSTED only have one workspace
+                tenants = TenantService.get_join_tenants(account)
+                if len(tenants) == 0:
+                    system_features = FeatureService.get_system_features()
+
+                    if system_features.is_allow_create_workspace and not system_features.license.workspaces.is_available():
+                        raise WorkspacesLimitExceeded()
+                    else:
+                        return {
+                            "result": "fail",
+                            "data": "workspace not found, please contact system admin to invite you to join in a workspace",
+                        }
+
+                token_pair = AccountService.login(account=account, ip_address=extract_remote_ip(request))
+                AccountService.reset_login_error_rate_limit(identifier_for_rate_limit)
+
+        except SSOAuthenticationError as e:
+            logger.error(f"SSO authentication error: {str(e)}")
+            AccountService.add_login_error_rate_limit(identifier_for_rate_limit)
+            raise AuthenticationFailedError()
         except services.errors.account.AccountLoginError:
+            logger.warning("Account login error for: %s", normalized_identifier)
             raise AccountBannedError()
         except services.errors.account.AccountPasswordError as exc:
-            AccountService.add_login_error_rate_limit(normalized_email)
+            logger.warning("Password error for: %s", normalized_identifier)
+            AccountService.add_login_error_rate_limit(identifier_for_rate_limit)
             raise AuthenticationFailedError() from exc
-        # SELF_HOSTED only have one workspace
-        tenants = TenantService.get_join_tenants(account)
-        if len(tenants) == 0:
-            system_features = FeatureService.get_system_features()
-
-            if system_features.is_allow_create_workspace and not system_features.license.workspaces.is_available():
-                raise WorkspacesLimitExceeded()
-            else:
-                return {
-                    "result": "fail",
-                    "data": "workspace not found, please contact system admin to invite you to join in a workspace",
-                }
-
-        token_pair = AccountService.login(account=account, ip_address=extract_remote_ip(request))
-        AccountService.reset_login_error_rate_limit(normalized_email)
+        except Exception as e:
+            logger.error(f"Unexpected login error for {normalized_identifier}: {type(e).__name__}: {str(e)}", exc_info=True)
+            raise
 
         # Create response with cookies instead of returning tokens in body
         response = make_response({"result": "success"})
@@ -328,6 +394,30 @@ def _get_account_with_case_fallback(email: str):
         return account
 
     return AccountService.get_user_through_email(email.lower())
+
+
+def _is_valid_email(identifier: str) -> bool:
+    """
+    Check if the identifier is a valid email format.
+
+    Args:
+        identifier: User input (could be email or username)
+
+    Returns:
+        True if it looks like an email (contains @ and has domain part)
+    """
+    if '@' not in identifier:
+        return False
+
+    parts = identifier.split('@')
+    if len(parts) != 2:
+        return False
+
+    local_part, domain_part = parts
+
+    # Basic validation: both parts should be non-empty
+    # and domain should contain at least one dot
+    return bool(local_part) and bool(domain_part) and '.' in domain_part
 
 
 def _authenticate_account_with_case_fallback(

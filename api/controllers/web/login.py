@@ -20,7 +20,6 @@ from controllers.console.wraps import (
 )
 from controllers.web import web_ns
 from controllers.web.wraps import decode_jwt_token
-from libs.helper import EmailStr
 from libs.passport import PassportService
 from libs.password import valid_password
 from libs.token import (
@@ -33,7 +32,7 @@ from services.webapp_auth_service import WebAppAuthService
 
 
 class LoginPayload(BaseModel):
-    email: EmailStr
+    email: str
     password: str
 
     @field_validator("password")
@@ -43,12 +42,12 @@ class LoginPayload(BaseModel):
 
 
 class EmailCodeLoginSendPayload(BaseModel):
-    email: EmailStr
+    email: str
     language: str | None = None
 
 
 class EmailCodeLoginVerifyPayload(BaseModel):
-    email: EmailStr
+    email: str
     code: str
     token: str = Field(min_length=1)
 

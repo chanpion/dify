@@ -1,6 +1,7 @@
 from configs.extra.archive_config import ArchiveStorageConfig
 from configs.extra.notion_config import NotionConfig
 from configs.extra.sentry_config import SentryConfig
+from configs.extra.sso_config import SSOConfig
 
 
 class ExtraServiceConfig(
@@ -8,5 +9,6 @@ class ExtraServiceConfig(
     ArchiveStorageConfig,
     NotionConfig,
     SentryConfig,
+    SSOConfig,
 ):
     pass

@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from typing import Any, cast
 
+import requests
 from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -48,6 +49,7 @@ from services.errors.account import (
     MemberNotInTenantError,
     NoPermissionError,
     RoleAlreadyAssignedError,
+    SSOAuthenticationError,
     TenantNotFoundError,
 )
 from services.errors.workspace import WorkSpaceNotAllowedCreateError, WorkspacesLimitExceededError
@@ -444,6 +446,365 @@ class AccountService:
         refresh_token = redis_client.get(AccountService._get_account_refresh_token_key(account.id))
         if refresh_token:
             AccountService._delete_refresh_token(refresh_token.decode("utf-8"), account.id)
+
+    @staticmethod
+    def login_with_sso(email: str, password: str, ip_address: str | None = None) -> TokenPair:
+        """
+        Login with Spring Security SSO authentication.
+
+        This method:
+        1. Validates credentials against Spring Security
+        2. Auto-registers user in Dify if not exists
+        3. Generates JWT tokens with extended expiry (365 days)
+
+        Args:
+            email: User email address (used as Dify account identifier)
+            password: User password (will be validated by Spring Security)
+            ip_address: Client IP address for audit logging
+
+        Returns:
+            TokenPair containing access_token, refresh_token, and csrf_token
+
+        Raises:
+            SSOAuthenticationError: If SSO authentication fails
+        """
+
+        logger.info("=== SSO login_with_sso called - email: %s, ip: %s ===", email, ip_address)
+
+        # Check if SSO is enabled
+        auth_url = dify_config.SPRING_SECURITY_AUTH_URL
+        if not auth_url:
+            logger.error("SSO configuration missing - SPRING_SECURITY_AUTH_URL not set")
+            raise SSOAuthenticationError("SSO配置缺失，请联系管理员")
+
+        # Determine the login identifier for Spring Security
+        login_identifier = AccountService._get_sso_login_identifier(email)
+        logger.info("SSO - login_identifier: %s (from email: %s)", login_identifier, email)
+
+        # Step 1: Authenticate with Spring Security
+        logger.info("SSO - Step 1: Verifying credentials with Spring Security...")
+        AccountService._verify_with_spring_security(login_identifier, password, auth_url)
+        logger.info("SSO - Step 1: Verification successful")
+
+        # Step 2: Sync user to Dify (auto-register if needed)
+        logger.info("SSO - Step 2: Syncing user to Dify...")
+        # Always use email as Dify account identifier
+        name = AccountService._extract_name_from_email(email)
+        logger.info("SSO - Extracted name from email: %s", name)
+        account = AccountService._sync_user_from_sso(
+            email=email,
+            name=name,
+            ip_address=ip_address
+        )
+        logger.info(f"SSO - Step 2: User synced successfully, account_id: {account.id}")
+
+        # Step 3: Generate tokens with extended expiry (365 days)
+        exp = timedelta(days=365)
+        access_token = AccountService._get_sso_jwt_token(account, exp=exp)
+        refresh_token = _generate_refresh_token()
+        csrf_token = generate_csrf_token(account.id)
+
+        # Step 4: Store refresh token with extended expiry
+        try:
+            redis_client.setex(
+                AccountService._get_refresh_token_key(refresh_token),
+                int(exp.total_seconds()),
+                account.id
+            )
+            redis_client.setex(
+                AccountService._get_account_refresh_token_key(account.id),
+                int(exp.total_seconds()),
+                refresh_token
+            )
+            logger.info("SSO - Refresh tokens stored in Redis")
+        except Exception as e:
+            logger.warning(f"SSO - Failed to store refresh tokens in Redis (non-critical): {type(e).__name__}: {str(e)}")
+            # Continue anyway - tokens are still valid, just not cached
+
+        logger.info("SSO login successful for user: %s (login_identifier: %s)", email, login_identifier)
+        return TokenPair(access_token=access_token, refresh_token=refresh_token, csrf_token=csrf_token)
+
+    @staticmethod
+    def _get_sso_login_identifier(email: str) -> str:
+        """
+        Determine the login identifier to send to Spring Security.
+
+        Args:
+            email: User email from frontend
+
+        Returns:
+            Login identifier (email or username) based on configuration
+        """
+        if dify_config.SSO_LOGIN_IDENTIFIER_TYPE == "username":
+            # Extract username from email (part before @)
+            # Example: john.doe@example.com -> john.doe
+            username = email.split('@')[0]
+            logger.debug("Using username as login identifier: %s", username)
+            return username
+        else:
+            # Use email as login identifier (default)
+            logger.debug("Using email as login identifier: %s", email)
+            return email
+
+    @staticmethod
+    def _extract_name_from_email(email: str) -> str:
+        """
+        Extract display name from email address.
+
+        Args:
+            email: User email address
+
+        Returns:
+            Display name (e.g., 'john.doe@example.com' -> 'John Doe')
+        """
+        # Extract username part
+        username = email.split('@')[0]
+
+        # Convert common separators to spaces and capitalize
+        # Examples:
+        # - john.doe -> John Doe
+        # - john_doe -> John Doe
+        # - johndoe -> Johndoe
+        name = username.replace('.', ' ').replace('_', ' ').replace('-', ' ')
+        name = ' '.join(word.capitalize() for word in name.split())
+
+        return name
+
+    @staticmethod
+    def _verify_with_spring_security(email: str, password: str, auth_url: str):
+        """
+        Verify credentials with Spring Security authentication service.
+
+        Args:
+            email: User email or username
+            password: User password
+            auth_url: Spring Security authentication endpoint
+
+        Raises:
+            SSOAuthenticationError: Authentication failed
+        """
+        try:
+            # Support both flat and nested data formats
+            # Format 1 (flat): {"username": "admin", "password": "xxx"}
+            # Format 2 (nested): {"data": {"username": "admin", "password": "xxx"}}
+            request_payload = {
+                "data": {
+                    "username": email,
+                    "password": password
+                }
+            }
+
+            logger.info("SSO auth request to: %s", auth_url)
+            logger.debug("SSO auth payload: %s", request_payload)
+            logger.info(f"SSO auth - username length: {len(email)}, password length: {len(password)}")
+
+            response = requests.post(
+                auth_url,
+                json=request_payload,
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Request-Source": "dify-platform"
+                },
+                timeout=dify_config.SPRING_SECURITY_TIMEOUT
+            )
+
+            logger.info(f"SSO auth response status: {response.status_code}")
+            logger.info(f"SSO auth response body: {response.text}")
+
+            if response.status_code != 200:
+                error_msg = f"认证服务返回错误: HTTP {response.status_code}"
+                logger.error(f"SSO auth failed - status: {response.status_code}, body: {response.text[:500]}")
+                raise SSOAuthenticationError(error_msg)
+
+            # Parse response
+            result = response.json()
+            logger.debug(f"SSO auth parsed response: code={result.get('code')}, message={result.get('message')}")
+
+            # Check business code (support multiple formats)
+            code = result.get("code") or result.get("status")
+
+            # If code exists and is not success, raise error
+            if code and code != "00000" and code != "200" and code != "success":
+                message = result.get("message", "认证失败")
+                logger.error("SSO auth business error - code: %s, message: %s", code, message)
+                raise SSOAuthenticationError(message)
+
+            # Check if data field exists (JWT token response)
+            data = result.get("data")
+            if data:
+                # JWT token response format
+                # Support both: data.accessToken or data.token
+                access_token = data.get("accessToken") or data.get("access_token") or data.get("token")
+                if not access_token:
+                    raise SSOAuthenticationError("认证成功但未返回Token")
+
+                # Optionally validate JWT token structure
+                parts = access_token.split('.')
+                if len(parts) != 3:
+                    logger.warning("Invalid JWT token structure from SSO")
+
+                logger.debug("SSO JWT token received for user: %s", email)
+                return  # Success with JWT token
+
+            # Simple success response (no data field)
+            # If we reach here with status 200, consider it success
+            logger.info("SSO authentication successful for user: %s", email)
+            return data
+
+        except requests.exceptions.Timeout:
+            raise SSOAuthenticationError("认证服务响应超时，请稍后重试")
+        except requests.exceptions.ConnectionError:
+            raise SSOAuthenticationError("认证服务暂时不可用")
+        except requests.exceptions.JSONDecodeError:
+            raise SSOAuthenticationError("认证服务返回数据格式错误")
+        except Exception as e:
+            if isinstance(e, SSOAuthenticationError):
+                raise
+            logger.error(f"SSO verification error: {str(e)}", exc_info=True)
+            raise SSOAuthenticationError("认证服务异常")
+
+    @staticmethod
+    def _sync_user_from_sso(email: str, name: str, ip_address: str | None = None) -> Account:
+        """
+        Sync user from SSO to Dify database.
+        Auto-registers user if not exists.
+
+        Args:
+            email: User email
+            name: User display name
+            ip_address: Client IP address
+
+        Returns:
+            Account object
+        """
+        from sqlalchemy.exc import IntegrityError
+        
+        logger.info("SSO sync_user - email: %s, name: %s, ip: %s", email, name, ip_address)
+
+        # Normalize email
+        normalized_email = email.lower().strip()
+
+        # Check if user exists
+        logger.info("SSO sync_user - checking if user exists: %s", normalized_email)
+        account = AccountService.get_account_by_email_with_case_fallback(normalized_email)
+
+        if account:
+            # User exists - update last login info
+            logger.info("SSO sync_user - user exists: %s, updating login info", normalized_email)
+            if account.status == AccountStatus.BANNED:
+                raise Unauthorized("账号已被禁用")
+
+            if ip_address:
+                AccountService.update_login_info(account, ip_address=ip_address)
+
+            return account
+
+        # Auto-register if enabled
+        logger.info(f"SSO sync_user - user not found, auto-register enabled: {dify_config.SSO_AUTO_REGISTER}")
+        if not dify_config.SSO_AUTO_REGISTER:
+            raise SSOAuthenticationError("用户不存在，请联系管理员创建账号")
+
+        # Create new account with transaction safety
+        logger.info("SSO sync_user - starting auto-registration for: %s", normalized_email)
+        try:
+            with db.session.begin_nested():
+                logger.info("SSO sync_user - generating random password and salt")
+                # Generate random password (actual auth goes through SSO)
+                random_password = secrets.token_urlsafe(32)
+                salt = secrets.token_bytes(16)
+                base64_salt = base64.b64encode(salt).decode()
+                password_hashed = hash_password(random_password, salt)
+                base64_password_hashed = base64.b64encode(password_hashed).decode()
+
+                # Create account
+                logger.info("SSO sync_user - creating Account record")
+                account = Account(
+                    name=name,
+                    email=normalized_email
+                )
+                account.password = base64_password_hashed
+                account.password_salt = base64_salt
+                account.interface_language = 'zh-Hans'
+                account.interface_theme = 'light'
+                account.timezone = 'Asia/Shanghai'
+                account.status = AccountStatus.ACTIVE
+                account.created_at = naive_utc_now()
+                db.session.add(account)
+                db.session.flush()
+                logger.info(f"SSO sync_user - Account created, id: {account.id}")
+
+                # Create tenant
+                tenant_template = dify_config.SSO_DEFAULT_TENANT_TEMPLATE
+                tenant_name = tenant_template.format(name=name)
+                logger.info("SSO sync_user - creating Tenant: %s", tenant_name)
+
+                tenant = Tenant(name=tenant_name)
+                tenant.encrypt_secret_key = secrets.token_urlsafe(32)
+                db.session.add(tenant)
+                db.session.flush()
+                logger.info(f"SSO sync_user - Tenant created, id: {tenant.id}")
+
+                # Create tenant membership
+                logger.info("SSO sync_user - creating TenantAccountJoin")
+                tenant_account_join = TenantAccountJoin(
+                    tenant_id=tenant.id,
+                    account_id=account.id
+                )
+                tenant_account_join.role = TenantAccountRole.OWNER
+                tenant_account_join.created_at = naive_utc_now()
+                db.session.add(tenant_account_join)
+                logger.info("SSO sync_user - TenantAccountJoin created")
+
+            logger.info("SSO sync_user - committing transaction")
+            db.session.commit()
+            logger.info("SSO sync_user - transaction committed successfully")
+
+            # Update login info after successful commit
+            if ip_address:
+                AccountService.update_login_info(account, ip_address=ip_address)
+
+            logger.info("SSO auto-registered user: %s", normalized_email)
+            return account
+
+        except IntegrityError as e:
+            db.session.rollback()
+            # Concurrent registration - try fetching again
+            account = AccountService.get_account_by_email_with_case_fallback(normalized_email)
+            if account:
+                logger.info("SSO user already exists (concurrent creation): %s", normalized_email)
+                return account
+            logger.error(f"SSO user creation failed (integrity error): {str(e)}", exc_info=True)
+            raise SSOAuthenticationError(f"用户创建失败: 数据完整性错误 - {str(e)}")
+        except Exception as e:
+            db.session.rollback()
+            logger.error(f"SSO user creation failed: {type(e).__name__}: {str(e)}", exc_info=True)
+            raise SSOAuthenticationError(f"用户创建失败: {type(e).__name__} - {str(e)}")
+
+    @staticmethod
+    def _get_sso_jwt_token(account: Account, exp: timedelta = timedelta(days=365)) -> str:
+        """
+        Generate JWT token for SSO login with custom expiry.
+
+        Args:
+            account: User account
+            exp: Token expiration duration (default: 365 days)
+
+        Returns:
+            JWT token string
+        """
+        exp_dt = datetime.now(UTC) + exp
+        exp_timestamp = int(exp_dt.timestamp())
+
+        payload = {
+            "user_id": account.id,
+            "exp": exp_timestamp,
+            "iss": dify_config.EDITION,
+            "sub": "Console API Passport",
+            "sso": True  # Mark as SSO token
+        }
+
+        token: str = PassportService().issue(payload)
+        return token
 
     @staticmethod
     def refresh_token(refresh_token: str) -> TokenPair:

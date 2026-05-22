@@ -38,10 +38,6 @@ export default function MailAndPasswordAuth({ isInvite, isEmailSetup, allowRegis
       toast.error(t('error.emailEmpty', { ns: 'login' }))
       return
     }
-    if (!emailRegex.test(email)) {
-      toast.error(t('error.emailInValid', { ns: 'login' }))
-      return
-    }
     if (!password?.trim()) {
       toast.error(t('error.passwordEmpty', { ns: 'login' }))
       return
@@ -105,8 +101,8 @@ export default function MailAndPasswordAuth({ isInvite, isEmailSetup, allowRegis
             onChange={e => setEmail(e.target.value)}
             disabled={isInvite}
             id="email"
-            type="email"
-            autoComplete="email"
+            type="text"
+            autoComplete="username"
             placeholder={t('emailPlaceholder', { ns: 'login' }) || ''}
             tabIndex={1}
           />

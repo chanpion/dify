@@ -251,6 +251,13 @@ class FeatureService:
         system_features.enable_trial_app = dify_config.ENABLE_TRIAL_APP
         system_features.enable_explore_banner = dify_config.ENABLE_EXPLORE_BANNER
 
+        # Spring Security SSO configuration
+        from configs.extra.sso_config import SSOConfig
+        sso_config = SSOConfig()
+        if sso_config.is_enabled:
+            system_features.sso_enforced_for_signin = True
+            system_features.sso_enforced_for_signin_protocol = "saml"  # Default protocol for Spring Security
+
     @classmethod
     def _fulfill_trial_models_from_env(cls) -> list[str]:
         return [
